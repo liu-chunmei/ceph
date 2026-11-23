@@ -301,17 +301,55 @@ public:
     return rb_cleaner->alloc_paddrs(length, hint);
   }
 
+  /**
+   * can_inplace_rewrite
+   *
+   * Whether the extent can be rewritten at its current location, instead of
+   * being reallocated, which saves the new address and the update of its
+   * LBA leaf entry.
+   *
+   * The in-place write is crash-safe because the content is already durable
+   * in the journal as deltas, which are plain byte range overwrites for the
+   * data types and thus idempotent on replay, see Cache::replay_delta().
+   *
+   * Any stable dirty non-root data extent can be rewritten in place by any
+   * of the rewrite transactions (TRIM_DIRTY, DEMOTE, PROMOTE, RECLAIM, etc.),
+   * except when constrained by tier migration:
+   * - clones are never mutated in the first place, see
+   *   ObjectDataHandler::get_edge_handle_policy(), but a shadow extent
+   *   is a copy that must be kept in sync by the rewrite which owns it;
+   * - an extent that is about to be promoted (or being promoted) will be
+   *   copied to the other tier, so don't move the source underneath it
+   *   unless the rewrite is the promotion itself.
+   */
   bool can_inplace_rewrite(Transaction& t,
     CachedExtentRef extent) final {
     if (!extent->is_stable_dirty()) {
       return false;
     }
-    assert((t.get_src() == transaction_type_t::TRIM_DIRTY) ||
-           (t.get_src() == transaction_type_t::DEMOTE) ||
-           (t.get_src() == transaction_type_t::PROMOTE));
-    ceph_assert_always(is_root_type(extent->get_type()) ||
-	extent->get_paddr().is_absolute());
-    return crimson::os::seastore::can_inplace_rewrite(extent->get_type());
+    assert(is_rewrite_transaction(t.get_src()));
+    if (is_root_type(extent->get_type())) {
+      return false;
+    }
+    ceph_assert_always(extent->get_paddr().is_absolute());
+    if (!crimson::os::seastore::can_inplace_rewrite(extent->get_type())) {
+      return false;
+    }
+    if (extent->is_shadow_extent()) {
+      return false;
+    }
+    // Stable dirty extents are eligible for in-place rewrite for all
+    // rewrite transaction types, except when pinned by tier migration
+    // (TRIM_DIRTY, DEMOTE only check promotion state).
+    if (t.get_src() == transaction_type_t::TRIM_DIRTY ||
+        t.get_src() == transaction_type_t::DEMOTE) {
+      auto pin_state = extent->get_pin_state();
+      if (pin_state == extent_pin_state_t::PendingPromote ||
+          pin_state == extent_pin_state_t::Promoting) {
+        return false;
+      }
+    }
+    return true;
   }
 
 #ifdef UNIT_TESTS_BUILT
@@ -720,7 +758,6 @@ public:
   using extents_by_writer_t = boost::container::small_vector<writer_extents_t, DEFAULT_OOL_WRITERS_CAPACITY>;
   struct dispatch_result_t {
     extents_by_writer_t alloc_map;
-    std::vector<CachedExtentRef> delayed_extents;
     io_usage_t usage;
   };
 
