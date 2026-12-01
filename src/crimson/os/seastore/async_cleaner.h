@@ -36,8 +36,38 @@ struct segment_info_t {
   boost::intrusive::list_member_hook<
     boost::intrusive::link_mode<boost::intrusive::auto_unlink>> empty_hook;
 
-  boost::intrusive::list_member_hook<
+  // closed segments, indexed by utilization bucket and ordered by age,
+  // see SegmentCleaner::closed_util_buckets
+  boost::intrusive::set_member_hook<
     boost::intrusive::link_mode<boost::intrusive::auto_unlink>> closed_bucket_hook;
+
+  // closed segments ordered by utilization, see SegmentCleaner::gc_util_tree
+  boost::intrusive::set_member_hook<
+    boost::intrusive::link_mode<boost::intrusive::auto_unlink>> gc_util_hook;
+
+  // the key of gc_util_hook, only valid while gc_util_hook is linked
+  double gc_util_key = 0;
+
+  // true if the segment is queued in SegmentCleaner::gc_util_dirty_segments
+  bool gc_util_dirty = false;
+
+  struct gc_age_less_t {
+    bool operator()(const segment_info_t &l, const segment_info_t &r) const {
+      if (l.modify_time != r.modify_time) {
+        return l.modify_time < r.modify_time;
+      }
+      return l.id < r.id;
+    }
+  };
+
+  struct gc_util_less_t {
+    bool operator()(const segment_info_t &l, const segment_info_t &r) const {
+      if (l.gc_util_key != r.gc_util_key) {
+        return l.gc_util_key < r.gc_util_key;
+      }
+      return l.id < r.id;
+    }
+  };
 
   // segment_info_t is initiated as set_empty()
   Segment::segment_state_t state = Segment::segment_state_t::EMPTY;
@@ -729,6 +759,16 @@ public:
 
   bool should_trim() const {
     return should_trim_alloc() || should_start_trim_dirty();
+  }
+
+  /**
+   * Whether the next trim() only merges the cached backrefs into the backref
+   * tree (TRIM_ALLOC) without rewriting any dirty extents.  Such a trim can
+   * run concurrently with the cleaner, which reads the backref tree through
+   * its own transaction and is retried if the tree is updated under it.
+   */
+  bool should_trim_alloc_only() const {
+    return should_trim_alloc() && !should_start_trim_dirty();
   }
 
   bool should_block_io_on_trim() const {
@@ -1664,7 +1704,7 @@ private:
       const sea_time_point &now_time,
       const sea_time_point &bound_time) const;
 
-  segment_id_t get_next_reclaim_segment() const;
+  segment_id_t get_next_reclaim_segment();
 
   struct reclaim_state_t {
     rewrite_gen_t generation;
@@ -1788,16 +1828,52 @@ private:
     const segment_header_t& header,
     segment_id_t segment_id);
 
+  /*
+   * GC candidate indexes, maintained on segment close / utilization change
+   * so that get_next_reclaim_segment() doesn't have to scan all the closed
+   * segments:
+   *
+   * - closed_util_buckets[b]: closed segments within utilization bucket b,
+   *   ordered by modify_time (oldest first). For both COST_BENEFIT and
+   *   BENEFIT, the score is strictly increasing with the segment's age at
+   *   a fixed utilization, so the best candidates of a bucket are among its
+   *   oldest segments.
+   * - gc_util_tree: all closed segments ordered by utilization (lowest
+   *   first), which yields the exact greedy / zero-utilization candidate.
+   *   Utilization changes on every extent release, so the re-insertion is
+   *   deferred to the next selection, see flush_gc_util_updates().
+   */
   using closed_bucket_hook_options = boost::intrusive::member_hook<
     segment_info_t,
-    boost::intrusive::list_member_hook<
+    boost::intrusive::set_member_hook<
       boost::intrusive::link_mode<boost::intrusive::auto_unlink>>,
     &segment_info_t::closed_bucket_hook>;
-  using closed_bucket_list_t = boost::intrusive::list<
+  using closed_bucket_tree_t = boost::intrusive::set<
     segment_info_t,
     closed_bucket_hook_options,
+    boost::intrusive::compare<segment_info_t::gc_age_less_t>,
     boost::intrusive::constant_time_size<false>>;
-  std::array<closed_bucket_list_t, NUM_CLOSED_UTIL_BUCKETS> closed_util_buckets;
+  std::array<closed_bucket_tree_t, NUM_CLOSED_UTIL_BUCKETS> closed_util_buckets;
+
+  using gc_util_hook_options = boost::intrusive::member_hook<
+    segment_info_t,
+    boost::intrusive::set_member_hook<
+      boost::intrusive::link_mode<boost::intrusive::auto_unlink>>,
+    &segment_info_t::gc_util_hook>;
+  using gc_util_tree_t = boost::intrusive::set<
+    segment_info_t,
+    gc_util_hook_options,
+    boost::intrusive::compare<segment_info_t::gc_util_less_t>,
+    boost::intrusive::constant_time_size<false>>;
+  gc_util_tree_t gc_util_tree;
+  /// segments whose gc_util_hook awaits re-insertion into gc_util_tree
+  std::vector<segment_id_t> gc_util_dirty_segments;
+
+  /// The max number of eligible segments examined in each utilization
+  /// bucket by the benefit based gc formulas.
+  static constexpr std::size_t GC_CANDIDATES_PER_BUCKET = 8;
+
+  void flush_gc_util_updates();
 
   void adjust_segment_util(segment_id_t segment, double old_usage, double new_usage) {
     auto old_index = get_bucket_index(old_usage);
@@ -1807,13 +1883,37 @@ private:
     stats.segment_util.buckets[new_index].count++;
 
     auto& info = segments[segment];
-    if (old_index < NUM_CLOSED_UTIL_BUCKETS) {
+    if (new_index >= NUM_CLOSED_UTIL_BUCKETS || !info.is_closed()) {
+      // not a GC candidate (open or empty)
       if (info.closed_bucket_hook.is_linked()) {
         info.closed_bucket_hook.unlink();
       }
+      if (info.gc_util_hook.is_linked()) {
+        info.gc_util_hook.unlink();
+      }
+      // gc_util_dirty is left untouched on purpose: if set, the segment is
+      // already queued in gc_util_dirty_segments, which is resolved by
+      // flush_gc_util_updates().
+      return;
     }
-    if (new_index < NUM_CLOSED_UTIL_BUCKETS && info.is_closed()) {
-      closed_util_buckets[new_index].push_back(info);
+
+    // closed segments' modify_time is immutable, so the position within
+    // the bucket never changes, only relink if the bucket does.
+    if (old_index != new_index || !info.closed_bucket_hook.is_linked()) {
+      if (info.closed_bucket_hook.is_linked()) {
+        info.closed_bucket_hook.unlink();
+      }
+      closed_util_buckets[new_index].insert(info);
+    }
+
+    if (!info.gc_util_dirty) {
+      // the key is going stale, take it out of the tree until the next
+      // flush_gc_util_updates().
+      if (info.gc_util_hook.is_linked()) {
+        info.gc_util_hook.unlink();
+      }
+      info.gc_util_dirty = true;
+      gc_util_dirty_segments.push_back(segment);
     }
   }
 

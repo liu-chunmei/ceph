@@ -1256,6 +1256,7 @@ void SegmentCleaner::close_segment(segment_id_t segment)
   }
   auto new_usage = calc_utilization(segment);
   adjust_segment_util(segment, old_usage, new_usage);
+
   INFO("closed, {} -- {}", stat_printer_t{*this, false}, seg_info);
 }
 
@@ -1304,8 +1305,6 @@ double SegmentCleaner::calc_gc_benefit_cost(
 using do_reclaim_space_ertr = base_ertr;
 using do_reclaim_space_ret = do_reclaim_space_ertr::future<>;
 do_reclaim_space_ret do_reclaim_space(
-    const std::vector<CachedExtentRef> &backref_extents,
-    backref_mapping_list_t &pin_list,
     std::size_t &reclaimed,
     std::size_t &runs,
     ExtentCallbackInterface &extent_callback,
@@ -1333,8 +1332,7 @@ do_reclaim_space_ret do_reclaim_space(
   // 	tree doesn't match the extent's paddr
   // 3. the extent is physical and doesn't exist in the
   // 	lba tree, backref tree or backref cache;
-  return repeat_eagain([&extent_callback, &backref_extents,
-			&shard_stats, &pin_list, &reclaimed,
+  return repeat_eagain([&extent_callback, &shard_stats, &reclaimed,
 			&runs, is_cold, &backref_manager,
 			modify_time, start_pos, end_pos, target_generation] {
     reclaimed = 0;
@@ -1351,31 +1349,56 @@ do_reclaim_space_ret do_reclaim_space(
       src,
       "clean_reclaim_space",
       CACHE_HINT_NOCACHE,
-      [&extent_callback, &backref_extents, &pin_list, modify_time,
+      [&extent_callback, modify_time,
       &backref_manager, &reclaimed, start_pos, end_pos,
       target_generation](auto &t)
     {
-      return seastar::do_with(
-        std::vector<CachedExtentRef>(backref_extents),
-        [&extent_callback, &t, &reclaimed, &pin_list, modify_time,
-	&backref_manager, start_pos, end_pos, target_generation](auto &extents)
+      // The backref tree is read by the transaction t itself, rather than
+      // by a separate transaction whose cursors and extents are carried
+      // over (which required the backref tree to be quiescent in between,
+      // i.e. no concurrent trim). Everything is kept by value, and the
+      // tree nodes are tracked by t's read set: if a concurrent
+      // backref merge (TRIM_ALLOC) replaces any of them, t is conflicted
+      // and retried by repeat_eagain, so t never acts on a stale view.
+      return backref_manager.get_mappings(
+        t, start_pos, end_pos
+      ).si_then([&extent_callback, &t, &reclaimed, &backref_manager,
+                 modify_time, start_pos, end_pos,
+                 target_generation](auto pin_list)
       {
-        LOG_PREFIX(SegmentCleaner::do_reclaim_space);
-        // calculate live extents
-        auto cached_backref_entries =
-          backref_manager.get_cached_backref_entries_in_range(start_pos, end_pos);
+        // Snapshot the tree mappings and the cached backref entries in the
+        // same synchronous section. The merge moves the cached entries into
+        // the tree and trims them from the cache atomically in respect to
+        // the other fibers, so the union of both is always consistent, and
+        // this section can't interleave with a merge.
         backref_entry_query_set_t backref_entries;
+        bool first_pin = true;
         for (auto &pin : pin_list) {
-	  pin.renew_cursor(t);
+          if (first_pin && pin.get_key() < start_pos) {
+            // BackrefManager::get_mappings may include a entry before
+            // start_pos, which is semantically inconsistent with the
+            // requirements of the cleaner
+            first_pin = false;
+            continue;
+          }
+          first_pin = false;
           backref_entries.emplace(
             pin.get_key(),
             pin.get_val(),
             pin.get_length(),
             pin.get_type());
         }
+        auto cached_backref_entries =
+          backref_manager.get_cached_backref_entries_in_range(start_pos, end_pos);
         for (auto &cached_backref : cached_backref_entries) {
           if (cached_backref.laddr == L_ADDR_NULL) {
             auto it = backref_entries.find(cached_backref.paddr);
+            if (it == backref_entries.end()) {
+              // The tree view is stale, the concurrent backref merge has
+              // conflicted t, which is going to be retried.
+              ceph_assert(t.is_conflicted());
+              continue;
+            }
             assert(it->len == cached_backref.len);
             backref_entries.erase(it);
           } else {
@@ -1396,43 +1419,54 @@ do_reclaim_space_ret do_reclaim_space(
             return a.paddr < b.paddr;
           });
 
-        // retrieve live extents
-        DEBUGT("start, backref_entries={}, backref_extents={}",
-               t, sorted_entries.size(), extents.size());
- return seastar::do_with(
-   std::move(sorted_entries),
-   [&extent_callback, &extents, &t](auto &sorted_entries) {
-   return trans_intr::parallel_for_each(
-     sorted_entries,
-     [&extent_callback, &extents, &t](auto &ent)
-   {
-     LOG_PREFIX(SegmentCleaner::do_reclaim_space);
-     TRACET("getting extent of type {} at {}~0x{:x}",
-       t,
-       ent.type,
-       ent.paddr,
-       ent.len);
-     return extent_callback.get_extents_if_live(
-       t, ent.type, ent.paddr, ent.laddr, ent.len
-     ).si_then([FNAME, &extents, &ent, &t](auto list) {
-       if (list.empty()) {
-  TRACET("addr {} dead, skipping", t, ent.paddr);
-       } else {
-  for (auto &e : list) {
-    extents.emplace_back(std::move(e));
-  }
-       }
-     });
-   });
- }).si_then([FNAME, &extents, &extent_callback,
-		    &reclaimed, &t, modify_time, target_generation] {
-          DEBUGT("reclaim {} extents", t, extents.size());
-          // rewrite live extents
-	  for (auto &ext : extents) {
-	    reclaimed += ext->get_length();
-	  }
-	  return extent_callback.rewrite_extents(
-	    t, extents, target_generation, PLACEMENT_HINT_NULL, modify_time);
+        return backref_manager.retrieve_backref_extents_in_range(
+          t, start_pos, end_pos
+        ).si_then([&extent_callback, &t, &reclaimed, modify_time,
+                   target_generation,
+                   sorted_entries=std::move(sorted_entries)](auto extents) mutable
+        {
+          return seastar::do_with(
+            std::move(extents),
+            std::move(sorted_entries),
+            [&extent_callback, &t, &reclaimed, modify_time,
+             target_generation](auto &extents, auto &sorted_entries)
+          {
+            LOG_PREFIX(SegmentCleaner::do_reclaim_space);
+            // retrieve live extents
+            DEBUGT("start, backref_entries={}, backref_extents={}",
+                   t, sorted_entries.size(), extents.size());
+            return trans_intr::parallel_for_each(
+              sorted_entries,
+              [&extent_callback, &extents, &t](auto &ent)
+            {
+              LOG_PREFIX(SegmentCleaner::do_reclaim_space);
+              TRACET("getting extent of type {} at {}~0x{:x}",
+                t,
+                ent.type,
+                ent.paddr,
+                ent.len);
+              return extent_callback.get_extents_if_live(
+                t, ent.type, ent.paddr, ent.laddr, ent.len
+              ).si_then([FNAME, &extents, &ent, &t](auto list) {
+                if (list.empty()) {
+                  TRACET("addr {} dead, skipping", t, ent.paddr);
+                } else {
+                  for (auto &e : list) {
+                    extents.emplace_back(std::move(e));
+                  }
+                }
+              });
+            }).si_then([FNAME, &extents, &extent_callback,
+                        &reclaimed, &t, modify_time, target_generation] {
+              DEBUGT("reclaim {} extents", t, extents.size());
+              // rewrite live extents
+              for (auto &ext : extents) {
+                reclaimed += ext->get_length();
+              }
+              return extent_callback.rewrite_extents(
+                t, extents, target_generation, PLACEMENT_HINT_NULL, modify_time);
+            });
+          });
         });
       }).si_then([&extent_callback, &t] {
         return extent_callback.submit_transaction_direct(t);
@@ -1474,59 +1508,16 @@ SegmentCleaner::clean_space_ret SegmentCleaner::clean_space()
         pavail_ratio);
   sea_time_point start = seastar::lowres_system_clock::now();
 
-  // Backref-tree doesn't support tree-read during tree-updates with parallel
-  // transactions.  So, concurrent transactions between trim and reclaim are
-  // not allowed right now.
+  // The backref tree is read by the reclaim transactions themselves, see
+  // do_reclaim_space(), so the backref merge in the trimmer (TRIM_ALLOC) is
+  // allowed to run concurrently with the reclaim: a reclaim transaction
+  // that races with a merge is conflicted and retried.
   return seastar::do_with(
-    std::pair<std::vector<CachedExtentRef>, backref_mapping_list_t>(),
-    [this](auto &weak_read_ret) {
-    return repeat_eagain([this, &weak_read_ret] {
-      // Note: not tracked by shard_stats_t intentionally.
-      return extent_callback->with_transaction_intr(
-	  Transaction::src_t::READ,
-	  "retrieve_from_backref_tree",
-	  CACHE_HINT_NOCACHE,
-	  [this, &weak_read_ret](auto &t) {
-	return backref_manager.get_mappings(
-	  t,
-	  reclaim_state->start_pos,
-	  reclaim_state->end_pos
-	).si_then([this, &t, &weak_read_ret](auto pin_list) {
-	  if (!pin_list.empty()) {
-	    auto it = pin_list.begin();
-	    auto &first_pin = *it;
-	    if (first_pin.get_key() < reclaim_state->start_pos) {
-	      // BackrefManager::get_mappings may include a entry before
-	      // reclaim_state->start_pos, which is semantically inconsistent
-	      // with the requirements of the cleaner
-	      pin_list.erase(it);
-	    }
-	  }
-	  return backref_manager.retrieve_backref_extents_in_range(
-	    t,
-	    reclaim_state->start_pos,
-	    reclaim_state->end_pos
-	  ).si_then([pin_list=std::move(pin_list),
-		    &weak_read_ret](auto extents) mutable {
-	    weak_read_ret = std::make_pair(std::move(extents), std::move(pin_list));
-	  });
-	});
-      });
-    }).safe_then([&weak_read_ret] {
-      return std::move(weak_read_ret);
-    });
-  }).safe_then([this, FNAME, pavail_ratio, start](auto weak_read_ret) {
-    return seastar::do_with(
-      std::move(weak_read_ret.first),
-      std::move(weak_read_ret.second),
-      (size_t)0,
-      (size_t)0,
-      [this, FNAME, pavail_ratio, start](
-        auto &backref_extents, auto &pin_list, auto &reclaimed, auto &runs)
-    {
-      return do_reclaim_space(
-          backref_extents,
-          pin_list,
+    (size_t)0,
+    (size_t)0,
+    [this, FNAME, pavail_ratio, start](auto &reclaimed, auto &runs)
+  {
+    return do_reclaim_space(
           reclaimed,
           runs,
 	  *extent_callback,
@@ -1575,7 +1566,6 @@ SegmentCleaner::clean_space_ret SegmentCleaner::clean_space()
           return clean_space_ertr::now();
         }
       });
-    });
   });
 }
 
@@ -1595,6 +1585,7 @@ SegmentCleaner::mount_ret SegmentCleaner::mount()
       sms));
   
   segments.reset();
+  gc_util_dirty_segments.clear();
   for (auto sm : sms) {
     segments.add_segment_manager(*sm);
   }
@@ -1863,7 +1854,27 @@ void SegmentCleaner::mark_space_free(
         space_tracker->get_usage(seg_addr.get_segment_id()));
 }
 
-segment_id_t SegmentCleaner::get_next_reclaim_segment() const
+void SegmentCleaner::flush_gc_util_updates()
+{
+  for (auto seg_id : gc_util_dirty_segments) {
+    auto &info = segments[seg_id];
+    if (!info.gc_util_dirty) {
+      continue;
+    }
+    info.gc_util_dirty = false;
+    if (!info.is_closed()) {
+      // went back to open/empty since it was queued
+      assert(!info.gc_util_hook.is_linked());
+      continue;
+    }
+    assert(!info.gc_util_hook.is_linked());
+    info.gc_util_key = calc_utilization(seg_id);
+    gc_util_tree.insert(info);
+  }
+  gc_util_dirty_segments.clear();
+}
+
+segment_id_t SegmentCleaner::get_next_reclaim_segment()
 {
   LOG_PREFIX(SegmentCleaner::get_next_reclaim_segment);
   segment_id_t id = NULL_SEG_ID;
@@ -1888,56 +1899,71 @@ segment_id_t SegmentCleaner::get_next_reclaim_segment() const
   // See doc/dev/crimson/seastore.rst#cleaner-gc-autotune.
   segment_id_t greedy_id = NULL_SEG_ID;
   double greedy_min_util = 1.0;
+
+  // Segments of the journal in use can't be reclaimed.
+  const auto journal_tail = (trimmer == nullptr)
+    ? JOURNAL_SEQ_NULL
+    : trimmer->get_journal_tail();
+  auto is_eligible = [this, &journal_tail](const segment_info_t &info) {
+    return info.is_closed() &&
+           (trimmer == nullptr || !info.is_in_journal(journal_tail));
+  };
+
+  // The exact greedy candidate is the first eligible segment of the
+  // utilization ordered tree: O(log N) plus the number of the leading
+  // ineligible journal segments.
+  flush_gc_util_updates();
+  for (const auto &info : gc_util_tree) {
+    if (is_eligible(info)) {
+      greedy_id = info.id;
+      greedy_min_util = info.gc_util_key;
+      break;
+    }
+  }
+  if (greedy_id != NULL_SEG_ID && greedy_min_util == 0.0) {
+    DEBUG("fast-path zero-utilization segment {}", greedy_id);
+    return greedy_id;
+  }
+
   if (gc_formula == gc_formula_t::GREEDY) {
-    // Fast-path greedy selection: inspect lowest utilization buckets first in O(1)
-    for (std::size_t b = 0; b < NUM_CLOSED_UTIL_BUCKETS; ++b) {
-      if (closed_util_buckets[b].empty()) {
-        continue;
-      }
-      for (const auto& segment_info : closed_util_buckets[b]) {
-        if (trimmer == nullptr ||
-            !segment_info.is_in_journal(trimmer->get_journal_tail())) {
-          double util = calc_utilization(segment_info.id);
-          if (util < greedy_min_util) {
-            greedy_min_util = util;
-            greedy_id = segment_info.id;
-            if (util == 0.0) {
-              DEBUG("fast-path zero-utilization greedy segment {}", greedy_id);
-              return greedy_id;
-            }
-          }
-        }
-      }
-      if (greedy_id != NULL_SEG_ID) {
-        DEBUG("greedy picked segment {} with util {:.4f} from bucket {}",
-              greedy_id, greedy_min_util, b);
-        return greedy_id;
-      }
+    if (greedy_id != NULL_SEG_ID) {
+      DEBUG("greedy picked segment {} with util {:.4f}",
+            greedy_id, greedy_min_util);
+      return greedy_id;
     }
   } else {
-    // For COST_BENEFIT / BENEFIT formulas: scan closed segments in utilization buckets
+    // For COST_BENEFIT / BENEFIT formulas: inspect the oldest (highest scoring)
+    // segments from each utilization bucket in the prioritized bucket tree.
     for (std::size_t b = 0; b < NUM_CLOSED_UTIL_BUCKETS; ++b) {
       if (closed_util_buckets[b].empty()) {
         continue;
       }
-      for (const auto& segment_info : closed_util_buckets[b]) {
-        if (trimmer == nullptr ||
-            !segment_info.is_in_journal(trimmer->get_journal_tail())) {
+      std::size_t examined = 0;
+      for (const auto &segment_info : closed_util_buckets[b]) {
+        if (is_eligible(segment_info)) {
           double util = calc_utilization(segment_info.id);
           if (util == 0.0) {
             DEBUG("fast-path zero-utilization segment {}", segment_info.id);
             return segment_info.id;
           }
-          double benefit_cost = calc_gc_benefit_cost(segment_info.id, now_time, bound_time);
+          double benefit_cost = calc_gc_benefit_cost(
+            segment_info.id, now_time, bound_time);
           if (benefit_cost > max_benefit_cost) {
             id = segment_info.id;
             max_benefit_cost = benefit_cost;
           }
-          if (util < greedy_min_util) {
-            greedy_id = segment_info.id;
-            greedy_min_util = util;
+          if (++examined >= GC_CANDIDATES_PER_BUCKET) {
+            break;
           }
         }
+      }
+    }
+
+    if (greedy_id != NULL_SEG_ID && (id == NULL_SEG_ID || greedy_id == id)) {
+      double benefit_cost = calc_gc_benefit_cost(greedy_id, now_time, bound_time);
+      if (benefit_cost > max_benefit_cost) {
+        id = greedy_id;
+        max_benefit_cost = benefit_cost;
       }
     }
   }
