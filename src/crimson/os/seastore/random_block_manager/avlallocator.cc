@@ -77,15 +77,10 @@ void AvlAllocator::_remove_from_tree(rbm_abs_addr start, rbm_abs_addr size)
 
 rbm_abs_addr AvlAllocator::find_block(size_t size)
 {
-  const auto comp = extent_size_tree.key_comp();
-  auto iter = extent_size_tree.lower_bound(
-    extent_range_t{base_addr, base_addr + size}, comp);
-  for (; iter != extent_size_tree.end(); ++iter) {
-    assert(is_aligned(iter->start, block_size));
-    rbm_abs_addr off = iter->start;
-    if (off + size <= iter->end) {
-      return off;
-    } 
+  auto r = extent_size_tree.find_best_fit(size);
+  if (r) {
+    assert(is_aligned(r->start, block_size));
+    return r->start;
   }
   return get_end();
 }
@@ -95,9 +90,9 @@ extent_len_t AvlAllocator::find_block(
   rbm_abs_addr &start)
 {
   uint64_t max_size = 0;
-  auto p = extent_size_tree.rbegin();
-  if (p != extent_size_tree.rend()) {
-    max_size = p->end - p->start;
+  auto p = extent_size_tree.find_largest();
+  if (p) {
+    max_size = p->length();
   }
   const auto compare = extent_tree.key_comp();
   auto rs = extent_tree.lower_bound(extent_range_t{start, size}, compare);
@@ -115,13 +110,11 @@ extent_len_t AvlAllocator::find_block(
     return max_size;
   }
 
-  const auto comp = extent_size_tree.key_comp();
-  auto iter = extent_size_tree.lower_bound(
-    extent_range_t{base_addr, base_addr + size}, comp);
-  ceph_assert(iter != extent_size_tree.end());
-  ceph_assert(is_aligned(iter->start, block_size));
-  ceph_assert(size <= iter->length());
-  start = iter->start;
+  auto r = extent_size_tree.find_best_fit(size);
+  ceph_assert(r);
+  ceph_assert(is_aligned(r->start, block_size));
+  ceph_assert(size <= r->length());
+  start = r->start;
   return size;
 }
 
@@ -206,15 +199,14 @@ std::optional<interval_set<rbm_abs_addr>> AvlAllocator::alloc_extent(
   ceph_assert(is_aligned(size, block_size));
   ceph_assert(size <= max_alloc_size);
 
-  const auto comp = extent_size_tree.key_comp();
-  auto iter = extent_size_tree.lower_bound(
-    extent_range_t{base_addr, base_addr + size}, comp);
-  if (iter == extent_size_tree.end()) {
+  // O(1) best-fit via power-of-two size-class bins
+  auto r = extent_size_tree.find_best_fit(size);
+  if (!r) {
     return std::nullopt;
   }
 
   // Fast direct range allocation: eliminates redundant secondary extent_tree search
-  rbm_abs_addr start = _alloc_from_range(*iter, size);
+  rbm_abs_addr start = _alloc_from_range(*r, size);
   DEBUG("allocate addr: {}, allocate size: {}, available size: {}",
         start, size, available_size);
 
